@@ -1,0 +1,7 @@
+name: astrbot_plugin_emrank
+display_name: EMRank
+desc: 在插件页授权 EMRank，向 AstrBot 原生模型列表同步向量、重排和决策模型。
+version: v0.1.0
+author: EMRank
+repo: https://github.com/un4gt/astrbot_plugin_emrank
+astrbot_version: ">=4.29.4,<=4.30.5"

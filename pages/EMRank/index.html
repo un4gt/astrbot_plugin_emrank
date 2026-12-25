@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>EMRank</title>
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.6 system-ui,sans-serif; }
+    body { margin: 0 auto; padding: 2rem 1rem; max-width: 40rem; }
+    h1 { margin: 0; font-size: 1.6rem; }
+    button { font: inherit; font-weight: 600; cursor: pointer; }
+    button,input { border: 1px solid #8888; border-radius: .6rem; padding: .6rem 1rem; }
+    button { background: transparent; color: inherit; }
+    button:disabled { opacity: .5; cursor: wait; }
+    .primary { background: #5841ce; color: white; border-color: transparent; }
+    .row { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
+    input { box-sizing: border-box; font: inherit; width: 100%; margin: .5rem 0; }
+    li { border-bottom: 1px solid #8884; padding: .7rem 0; overflow-wrap: anywhere; }
+    ul { padding: 0; list-style: none; }
+    #message { min-height: 1.6em; }
+  </style>
+</head>
+<body>
+  <h1>EMRank</h1>
+  <p id="status">正在检查授权…</p>
+  <div class="row">
+    <button class="primary" id="start">Sign in with EMRank</button>
+    <button id="sync" hidden>同步模型</button>
+    <button id="logout" hidden>退出登录</button>
+  </div>
+  <form id="login" hidden autocomplete="off">
+    <p>在新标签页打开以下授权链接，选择授权时长。确认后将一次性授权码粘贴到这里。</p>
+    <label>授权链接<input id="authorize" readonly spellcheck="false"></label>
+    <button id="copy" type="button">复制授权链接</button>
+    <p>请在 90 秒内打开链接，并在取得授权码后的 60 秒内粘贴。不要分享链接或授权码。</p>
+    <label>一次性授权码<input id="code" type="password" required maxlength="4096" autocomplete="off" spellcheck="false"></label>
+    <button class="primary">完成登录并同步模型</button>
+  </form>
+  <p role="status" id="message"></p>
+  <ul id="models"></ul>
+  <script>
+    const el = id => document.getElementById(id)
+    const api = window.AstrBotPluginPage
+    let handle
+    async function perform(action) {
+      const body = {action}
+      if (action === "complete") {
+        body.code = el("code").value
+        body.handle = handle
+      }
+      el("code").value = ""
+      el("message").textContent = "正在处理…"
+      for (const button of document.querySelectorAll("button")) button.disabled = true
+      try {
+        const data = await api.apiPost("account", body)
+        el("message").textContent = ""
+        el("login").hidden = action !== "start"
+        if (action === "start") {
+          handle = data.handle
+          el("authorize").value = data.url
+          return
+        }
+        handle = undefined
+        el("authorize").value = ""
+        const active = Boolean(data.deadline)
+        el("status").textContent = active ? "授权有效期　" + data.deadline : "请登录以同步向量、重排和决策模型"
+        el("sync").hidden = el("logout").hidden = !active
+        el("models").replaceChildren()
+        for (const name of data.models || []) {
+          const item = document.createElement("li")
+          item.textContent = name
+          el("models").append(item)
+        }
+        if (active) el("message").textContent = "在模型管理中选择决策模型，知识库可选择向量和重排模型。"
+        if (data.skipped?.length) el("message").textContent += " 缺少默认维度，已跳过 " + data.skipped.join("、")
+        if (data.revoked === false) el("message").textContent = "本地已退出，请在 EMRank 我的授权页面确认撤销。"
+      } catch (error) {
+        el("message").textContent = error.message
+        if (action === "complete") {
+          el("login").hidden = true
+          el("sync").hidden = el("logout").hidden = false
+        }
+      } finally {
+        for (const button of document.querySelectorAll("button")) button.disabled = false
+      }
+    }
+    el("start").onclick = () => perform("start")
+    el("copy").onclick = async () => {
+      el("authorize").select()
+      try {
+        await navigator.clipboard.writeText(el("authorize").value)
+        el("message").textContent = "链接已复制"
+      } catch {
+        el("message").textContent = "链接已选中，请手动复制并在新标签页打开。"
+      }
+    }
+    el("sync").onclick = () => perform("sync")
+    el("logout").onclick = () => perform("logout")
+    el("login").onsubmit = event => { event.preventDefault(); perform("complete") }
+    api.ready().then(() => perform("status"))
+  </script>
+</body>
+</html>
