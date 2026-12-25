@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        astrbot: ['4.29.4', '4.30.5']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Check public checkout and version tags
+        shell: bash
+        run: |
+          if [[ "$(git ls-tree HEAD -- core)" != "160000 commit "* ||
+                "$(git config -f .gitmodules submodule.core.update)" != none ||
+                -e core/Cargo.toml ]]; then
+            echo "::error::Expected an uninitialized Core submodule with update = none"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            number='(0|[1-9][0-9]*)'
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v$number\.$number\.$number$ ]]; then
+              echo "::error::Expected a vX.Y.Z tag without leading zeros"
+              exit 1
+            fi
+          fi
+
+      - name: Lint and format
+        run: |
+          pipx run --spec ruff==0.15.22 ruff check main.py tests
+          pipx run --spec ruff==0.15.22 ruff format --check main.py tests
+
+      - name: Test with astrbot
+        run: >-
+          pipx run --spec uv==0.9.17 uv run --no-project --python 3.12
+          --with "astrbot==${{ matrix.astrbot }}"
+          python -m unittest discover -s tests -v

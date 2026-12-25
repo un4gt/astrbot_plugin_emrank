@@ -37,6 +37,12 @@ python -c 'import secrets; open("provider-storage.key", "xb").write(secrets.toke
 
 卸载前请在插件页面退出登录，撤销本机授权并清除托管的模型。若撤销未确认，请到 EMRank「我的授权」检查。网站撤销会影响同一应用的其他设备。
 
+## 贡献者检查
+
+[CI](.github/workflows/ci.yml) 在 PR、推送到 `main` 或推送 `v*` 标签时运行，也可手动触发。用 AstrBot 4.29.4 和 4.30.5 验证插件注册、模型同步及三类提供商。测试用模拟客户端代替私有 wheel。标签须为 `vX.Y.Z`，数字段不能有多余的前导零。此流程只做检查，不请求发行权限或发布附件。
+
+本地可在**没有初始化 Core 的干净克隆**中执行 `act push -P ubuntu-24.04=catthehacker/ubuntu:act-latest --container-daemon-socket -`。首次运行会下载依赖，无需提供 GitHub 或 EMRank 凭据。
+
 ## 维护者构建
 
 有私有 Core 权限的维护者可在本仓库根目录执行 `git submodule update --init --checkout core`，按当前提交固定的版本构建。配置该应用和平台的发行材料后运行 `maturin build --release --locked --manifest-path core/Cargo.toml --out dist`。发布包仅包含插件运行文件、说明、许可和相应 wheel。
