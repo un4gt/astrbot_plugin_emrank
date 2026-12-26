@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import time
 from importlib.util import find_spec
+from typing import NamedTuple
 
 import httpx
 
@@ -24,6 +26,7 @@ CLIENT = Client("emrank-astrbot")
 EMBEDDING = "EMRank Embedding"
 RERANK = "EMRank Rerank"
 DECISION = "EMRank Decision"
+NO_ACTION = "无操作"
 HAS_WEB = find_spec("astrbot.api.web") is not None
 HAS_DECISION = (
     hasattr(ProviderType, "DECISION")
@@ -31,6 +34,12 @@ HAS_DECISION = (
     and find_spec("astrbot.core.provider.sources.system_one_decision_source")
     is not None
 )
+
+
+class ConfigLogin(NamedTuple):
+    handle: str
+    url: str
+    expires_at: float
 
 
 if HAS_DECISION:
@@ -75,7 +84,11 @@ class EMRankEmbedding(EmbeddingProvider):
         return (await self.get_embeddings([text]))[0]
 
     async def get_embeddings(self, text: list[str]) -> list[list[float]]:
-        vectors = await CLIENT.embeddings(self.provider_config["embedding_model"], text)
+        model = self.provider_config["embedding_model"]
+        if self.provider_config.get("emrank_request_dimensions"):
+            vectors = await CLIENT.embeddings(model, text, dimensions=self.get_dim())
+        else:
+            vectors = await CLIENT.embeddings(model, text)
         if any(len(vector) != self.get_dim() for vector in vectors):
             raise ValueError(
                 "EMRank 向量维度与模型配置不符，请检查知识库索引和模型目录"
@@ -97,7 +110,7 @@ class EMRankRerank(RerankProvider):
         return [RerankResult(index=i, relevance_score=score) for i, score in scores]
 
 
-def provider_config(model: Model) -> dict:
+def provider_config(model: Model, dimensions: int = 0) -> dict:
     kind, adapter, field = {
         "embedding": ("embedding", EMBEDDING, "embedding_model"),
         "reranker": ("rerank", RERANK, "rerank_model"),
@@ -113,25 +126,108 @@ def provider_config(model: Model) -> dict:
         field: model.id,
     }
     if kind == "embedding":
-        config["embedding_dimensions"] = model.dimensions
+        config["embedding_dimensions"] = dimensions or model.dimensions
+        if dimensions and dimensions != model.dimensions:
+            # A knowledge base's saved provider ID must never silently change size.
+            config["id"] += f" ({dimensions}D)"
+            config["emrank_request_dimensions"] = True
     return config
 
 
 class EMRankPlugin(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
-        self.settings = config or {}
+        self.settings = config if config is not None else {}
         self.manager = context.provider_manager
         self.lock = asyncio.Lock()
         self.pending = None
         self.adapters = {}
         self.kinds = []
         self.watcher = None
-        self.last_deadline = (
-            object()
-        )  # Reconcile saved models on the first local check.
+        # Reconcile saved models on the first local check.
+        self.last_deadline = object()
+
+    def _save_settings(self, **changes):
+        if all(self.settings.get(key) == value for key, value in changes.items()):
+            return
+        self.settings.update(changes)
+        if hasattr(self.settings, "save_config"):
+            self.settings.save_config()
+
+    async def _cancel_config_login(self):
+        pending = getattr(self.context, "_emrank_config_login", None)
+        if pending:
+            self.context._emrank_config_login = None
+            await CLIENT.cancel(pending.handle)
+        if self.settings.get("oauth_url"):
+            self._save_settings(oauth_url="", oauth_result="登录链接已失效，请重新生成")
+
+    async def _config_login(self):
+        # AstrBot saves the form and recreates the plugin on every submission.
+        # Context survives reload. The verifier and pending session stay in Rust.
+        pending = getattr(self.context, "_emrank_config_login", None)
+        action = self.settings.get("oauth_action", NO_ACTION)
+        url = self.settings.get("oauth_url", "")
+        code = self.settings.get("oauth_code", "")
+        valid_link = (
+            pending and pending.url == url and time.monotonic() < pending.expires_at
+        )
+        if action == NO_ACTION and not code:
+            if (pending or url) and not valid_link:
+                await self._cancel_config_login()
+            return
+
+        # Clear the code on disk before any network call, even for invalid input.
+        self._save_settings(
+            oauth_action=NO_ACTION, oauth_url="", oauth_code="", oauth_result="处理中"
+        )
+        try:
+            if action == "退出登录":
+                await self._cancel_config_login()
+                revoked = await CLIENT.logout()
+                result = (
+                    "已退出登录" if revoked else "已清除本地登录，请到 EMRank 确认撤销"
+                )
+            elif action == "取消登录":
+                await self._cancel_config_login()
+                result = "已取消本次登录"
+            elif action == "生成登录链接" and not code:
+                await self._cancel_config_login()
+                handle, url = await CLIENT.start()
+                self.context._emrank_config_login = ConfigLogin(
+                    handle,
+                    url,
+                    time.monotonic() + 300,
+                )
+                self._save_settings(
+                    oauth_url=url, oauth_result="请打开链接并填入一次性授权码"
+                )
+                return
+            elif (
+                action == NO_ACTION
+                and valid_link
+                and isinstance(code, str)
+                and 0 < len(code.strip()) <= 4096
+            ):
+                self.context._emrank_config_login = None
+                await CLIENT.complete(pending.handle, code.strip())
+                result = "登录成功"
+            else:
+                await self._cancel_config_login()
+                result = "授权已变更或过期，请重新生成登录链接"
+        except RuntimeError:
+            await self._cancel_config_login()
+            result = "登录操作失败，请检查连接和授权状态后重新生成链接"
+        self._save_settings(oauth_result=result)
+
+    async def _pause_model(self, config):
+        # Only auto-resume models that the plugin itself paused.
+        if config["enable"]:
+            paused = {**config, "enable": False, "emrank_paused": True}
+            await self.manager.update_provider(config["id"], paused)
 
     async def initialize(self):
+        await self._config_login()
         available = {
             "embedding": (EMBEDDING, ProviderType.EMBEDDING, EMRankEmbedding),
             "reranker": (RERANK, ProviderType.RERANK, EMRankRerank),
@@ -150,7 +246,9 @@ class EMRankPlugin(Star):
                 f"/{PLUGIN}/account", self.account, ["POST"], "EMRank 授权与同步"
             )
         else:
-            logger.info("EMRank 请在 AstrBot 所用的终端环境运行 emrank-provider login")
+            logger.info(
+                "EMRank 可在插件配置中生成登录链接，或在终端运行 emrank-provider login"
+            )
 
         # On a cold start AstrBot will load the saved providers itself. On reload
         # the manager is ready (older versions have started the webchat platform).
@@ -162,9 +260,7 @@ class EMRankPlugin(Star):
             if config.get("managed_by") != PLUGIN or not config["enable"]:
                 continue
             if config["type"] not in self.adapters:
-                # Only auto-resume models that the plugin itself paused.
-                paused = {**config, "enable": False, "emrank_paused": True}
-                await self.manager.update_provider(config["id"], paused)
+                await self._pause_model(config)
             elif running and config["id"] not in self.manager.inst_map:
                 await self.manager.load_provider(config)
         if running:
@@ -181,6 +277,9 @@ class EMRankPlugin(Star):
         while True:
             try:
                 async with self.lock:
+                    pending = getattr(self.context, "_emrank_config_login", None)
+                    if pending and time.monotonic() >= pending.expires_at:
+                        await self._cancel_config_login()
                     deadline = await CLIENT.status()
                     if deadline != self.last_deadline:
                         await self._reconcile(deadline)
@@ -194,8 +293,19 @@ class EMRankPlugin(Star):
             await asyncio.sleep(delay)
 
     async def _reconcile(self, deadline):
-        models = await CLIENT.models() if deadline else []
-        result = await self.sync(models)
+        try:
+            models = await CLIENT.models() if deadline else []
+            result = await self.sync(models, logged_out=not deadline)
+        except ValueError as exc:
+            self._save_settings(sync_result=str(exc))
+            raise
+        except RuntimeError:
+            self._save_settings(sync_result="同步失败，请检查授权和网络连接")
+            raise
+        status = f"已同步 {len(result['models'])} 个模型" if deadline else "未登录"
+        if result["skipped"]:
+            status += f"，跳过 {len(result['skipped'])} 个缺少维度的向量模型"
+        self._save_settings(sync_result=status)
         self.last_deadline = deadline
         return result
 
@@ -212,18 +322,50 @@ class EMRankPlugin(Star):
                 or self.manager.inst_map.get(inst.provider_config["id"]) is inst
             ]
 
-    async def sync(self, models: list[Model]) -> dict:
+    def _model_selection(self, models: list[Model]):
+        selected = {}
+        for kind in self.kinds:
+            field = f"{kind}_model"
+            value = self.settings.get(field, "")
+            if not isinstance(value, str):
+                raise ValueError(f"{field} 必须是单个模型 ID")
+            model_id = value.strip()
+            if model_id:
+                if not any(m.id == model_id and m.kind == kind for m in models):
+                    raise ValueError(f"请检查 {field} 的模型 ID、类型及授权范围")
+                selected[kind] = model_id
+        dimensions = (
+            self.settings.get("embedding_dimensions", 0)
+            if "embedding" in self.kinds
+            else 0
+        )
+        if type(dimensions) is not int or not 0 <= dimensions <= 2**32 - 1:
+            raise ValueError("向量维度必须为正整数，或填 0 使用默认值")
+        if dimensions and "embedding" not in selected:
+            raise ValueError("自定义维度时请指定向量模型 ID")
+        return selected, dimensions
+
+    async def sync(self, models: list[Model], *, logged_out=False) -> dict:
+        selected, dimensions = ({}, 0) if logged_out else self._model_selection(models)
         desired = {}
         skipped = []
-        inactive = set()
+        catalog = {model.id for model in models}
         for model in models:
-            if model.kind not in self.kinds:
-                inactive.add(f"EMRank/{model.id}")
+            if model.kind not in self.kinds or (
+                model.kind in selected and selected[model.kind] != model.id
+            ):
                 continue
-            if model.kind == "embedding" and not model.dimensions:
-                skipped.append(model.id)
-                continue
-            config = provider_config(model)
+            if model.kind == "embedding":
+                if (
+                    dimensions
+                    and model.supported_dimensions
+                    and dimensions not in model.supported_dimensions
+                ):
+                    raise ValueError("向量模型不支持指定维度，请检查模型目录")
+                if not dimensions and not model.dimensions:
+                    skipped.append(model.id)
+                    continue
+            config = provider_config(model, dimensions)
             desired[config["id"]] = config
         current = {c["id"]: c for c in self.manager.providers_config}
         for key, config in desired.items():
@@ -253,11 +395,12 @@ class EMRankPlugin(Star):
             if enabled and key not in self.manager.inst_map:
                 raise RuntimeError("AstrBot 未能加载 EMRank 提供商，请检查宿主日志")
         for key, config in current.items():
-            if (
-                config.get("managed_by") == PLUGIN
-                and key not in desired
-                and key not in inactive
-            ):
+            if config.get("managed_by") != PLUGIN or key in desired:
+                continue
+            model_id = config.get("embedding_model") or key.removeprefix("EMRank/")
+            if model_id in catalog:
+                await self._pause_model(config)
+            else:
                 await self.manager.delete_provider(provider_id=key)
                 # 4.11 replaces the saved list without refreshing the manager.
                 self.manager.providers_config = self.manager.acm.default_conf[
@@ -281,9 +424,11 @@ class EMRankPlugin(Star):
 
     async def _account(self, data: dict) -> dict:
         action = data.get("action")
-        if action in ("start", "logout") and self.pending:
-            await CLIENT.cancel(self.pending)
-            self.pending = None
+        if action in ("start", "logout"):
+            await self._cancel_config_login()
+            if self.pending:
+                await CLIENT.cancel(self.pending)
+                self.pending = None
         if action == "start":
             self.pending, url = await CLIENT.start()
             return {"url": url, "handle": self.pending}
@@ -309,7 +454,9 @@ class EMRankPlugin(Star):
                 "models": [
                     c["id"]
                     for c in self.manager.providers_config
-                    if c.get("managed_by") == PLUGIN and c["type"] in self.adapters
+                    if c.get("managed_by") == PLUGIN
+                    and c["type"] in self.adapters
+                    and not c.get("emrank_paused")
                 ]
             }
         else:

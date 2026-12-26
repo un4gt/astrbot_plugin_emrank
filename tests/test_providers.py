@@ -69,7 +69,17 @@ class AstrBotProviderTests(unittest.IsolatedAsyncioTestCase):
         schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8"))
         settings = {key: info["default"] for key, info in schema.items()}
         self.assertEqual(
-            settings, {"embedding": True, "reranker": True, "decision": True}
+            [settings[k] for k in ("embedding", "reranker", "decision")],
+            [True, True, True],
+        )
+        self.assertEqual(settings["oauth_action"], self.plugin.NO_ACTION)
+        self.assertEqual(settings["oauth_code"], "")
+        self.assertEqual(settings["embedding_dimensions"], 0)
+        self.assertTrue(
+            all(
+                not settings[f"{kind}_model"]
+                for kind in ("embedding", "reranker", "decision")
+            )
         )
         plugin = await self.load_plugin(settings)
         self.assertIsNone(plugin.watcher)
@@ -84,6 +94,128 @@ class AstrBotProviderTests(unittest.IsolatedAsyncioTestCase):
         if Version(VERSION) >= Version("4.29.4"):
             adapters.add("EMRank Decision")
         self.assertEqual(set(plugin.adapters), adapters)
+
+    async def test_config_login_scrubs_code_before_exchange_across_reloads(self):
+        from astrbot.api import AstrBotConfig
+
+        schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8"))
+        path = Path(os.environ["ASTRBOT_ROOT"]) / "plugin.json"
+
+        def read():
+            return AstrBotConfig(config_path=str(path), schema=schema)
+
+        settings = read()
+        settings.save_config({"oauth_action": "生成登录链接"})
+        self.client.start.return_value = (
+            "pending-handle",
+            "https://example.invalid/authorize",
+        )
+        first = await self.load_plugin(read())
+        await first.terminate()
+        settings = read()
+        self.assertEqual(settings["oauth_action"], self.plugin.NO_ACTION)
+        self.assertEqual(settings["oauth_url"], "https://example.invalid/authorize")
+        self.assertNotIn("pending-handle", path.read_text(encoding="utf-8-sig"))
+        settings.save_config({"oauth_code": " temporary-code "})
+
+        async def exchange(handle, code):
+            self.assertEqual((handle, code), ("pending-handle", "temporary-code"))
+            self.assertEqual(read()["oauth_code"], "")
+            self.assertEqual(read()["oauth_url"], "")
+
+        self.client.complete.side_effect = exchange
+        second = await self.load_plugin(read())
+        self.assertEqual(read()["oauth_result"], "登录成功")
+        await second.terminate()
+        await self.load_plugin(read())
+        self.client.complete.assert_awaited_once()
+
+    async def test_config_login_rejects_stale_codes_and_redacts_failure(self):
+        settings = {"oauth_code": "stale"}
+        plugin = await self.load_plugin(settings)
+        self.client.complete.assert_not_awaited()
+        self.assertEqual(settings["oauth_code"], "")
+        self.client.start.return_value = ("handle", "https://example.invalid/authorize")
+        settings["oauth_action"] = "生成登录链接"
+        await plugin._config_login()
+        settings["oauth_code"] = "bad-code"
+        self.client.complete.side_effect = RuntimeError("secret: bad-code")
+        await plugin._config_login()
+        self.assertEqual(settings["oauth_url"], "")
+        self.assertEqual(settings["oauth_code"], "")
+        self.assertNotIn("bad-code", str(settings))
+        self.assertIn("失败", settings["oauth_result"])
+        self.assertIsNone(self.context._emrank_config_login)
+
+    async def test_web_login_replaces_config_login_and_old_code_cannot_be_used(self):
+        settings = {"oauth_action": "生成登录链接"}
+        self.client.start.side_effect = [
+            ("config", "https://example.invalid/first"),
+            ("web", "https://example.invalid/second"),
+        ]
+        plugin = await self.load_plugin(settings)
+        self.assertTrue(settings["oauth_url"])
+        login = await plugin._account({"action": "start"})
+        self.assertEqual(login["handle"], "web")
+        self.client.cancel.assert_awaited_once_with("config")
+        self.assertEqual(settings["oauth_url"], "")
+        settings["oauth_code"] = "old"
+        await plugin._config_login()
+        self.client.complete.assert_not_awaited()
+        self.assertEqual(settings["oauth_code"], "")
+
+    async def test_manual_model_filter_and_dimensions_preserve_existing_index(self):
+        model = SimpleNamespace(
+            kind="embedding", id="demo/embed", dimensions=3, supported_dimensions=[2, 3]
+        )
+        second = SimpleNamespace(kind="embedding", id="demo/other", dimensions=3)
+        rank = SimpleNamespace(kind="reranker", id="demo/rank")
+        catalog = [model, second, rank]
+        settings = {}
+        plugin = await self.load_plugin(settings)
+        await plugin.sync(catalog)
+        settings.update(embedding_model=model.id, embedding_dimensions=2)
+        result = await plugin.sync(catalog)
+        self.assertEqual(
+            result["models"], ["EMRank/demo/embed (2D)", "EMRank/demo/rank"]
+        )
+        self.assertNotIn("EMRank/demo/embed", self.manager.inst_map)
+        provider = self.manager.inst_map["EMRank/demo/embed (2D)"]
+        self.client.embeddings.return_value = [[1.0, 0.0]] * 3
+        await provider.get_embeddings(["a", "b", "a"])
+        self.client.embeddings.assert_awaited_once_with(
+            model.id, ["a", "b", "a"], dimensions=2
+        )
+        settings.clear()
+        await plugin.sync(catalog)
+        self.assertEqual(self.manager.inst_map["EMRank/demo/embed"].get_dim(), 3)
+        self.assertEqual(len(self.manager.embedding_provider_insts), 2)
+        self.assertNotIn("EMRank/demo/embed (2D)", self.manager.inst_map)
+
+    async def test_invalid_selections_cannot_replace_existing_models_or_block_logout(
+        self,
+    ):
+        embed = SimpleNamespace(
+            kind="embedding", id="demo/embed", dimensions=None, supported_dimensions=[2]
+        )
+        settings = {"embedding_model": embed.id, "embedding_dimensions": 2}
+        plugin = await self.load_plugin(settings)
+        await plugin.sync([embed])
+        saved = list(self.manager.providers_config)
+        for changes in [
+            {"embedding_dimensions": 3},
+            {"embedding_dimensions": True},
+            {"embedding_model": ""},
+            {"reranker_model": embed.id},
+            {"embedding_model": "other"},
+        ]:
+            with self.subTest(changes=changes), patch.dict(settings, changes):
+                with self.assertRaises(ValueError):
+                    await plugin.sync([embed])
+                self.assertEqual(self.manager.providers_config, saved)
+        settings["embedding_model"] = "other"
+        await plugin._account({"action": "logout"})
+        self.assertFalse(self.manager.providers_config)
 
     async def test_sync_keeps_disabled_models_and_skips_missing_dimensions(self):
         model = SimpleNamespace(kind="reranker", id="demo/rank")

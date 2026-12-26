@@ -106,7 +106,7 @@
     el("logout").onclick = () => perform("logout")
     el("login").onsubmit = event => { event.preventDefault(); perform("complete") }
     function terminalLogin() {
-      el("status").textContent = "请在 AstrBot 所用的终端环境运行 emrank-provider login，登录后自动同步模型。"
+      el("status").textContent = "在 AstrBot 插件配置中选择「生成登录链接」并保存，重新打开配置即可复制链接。也可以在终端运行 emrank-provider login。"
       el("start").hidden = true
     }
     if (api?.ready && api.apiPost) {

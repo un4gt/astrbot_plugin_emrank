@@ -1,18 +1,71 @@
 {
+  "oauth_action": {
+    "type": "string",
+    "description": "EMRank 登录操作",
+    "options": ["无操作", "生成登录链接", "取消登录", "退出登录"],
+    "hint": "选择生成登录链接并保存，再重新打开插件配置。操作执行一次后自动复位。",
+    "default": "无操作"
+  },
+  "oauth_url": {
+    "type": "string",
+    "description": "登录链接（自动生成）",
+    "hint": "复制到浏览器，在 90 秒内打开。请勿修改或分享。",
+    "default": ""
+  },
+  "oauth_code": {
+    "type": "string",
+    "description": "一次性授权码",
+    "hint": "只填上方链接签发的完整授权码，60 秒内保存。宿主先写入配置，插件重载时清空。不要填写密码或 API Key。",
+    "default": ""
+  },
+  "oauth_result": {
+    "type": "string",
+    "description": "最近一次配置登录操作结果（自动填写）",
+    "default": ""
+  },
+  "sync_result": {
+    "type": "string",
+    "description": "模型同步状态（自动填写）",
+    "default": ""
+  },
   "embedding": {
     "type": "bool",
     "description": "启用向量模型",
     "default": true
+  },
+  "embedding_model": {
+    "type": "string",
+    "description": "向量模型 ID",
+    "hint": "留空自动同步。填写一个 EMRank 目录中的公开模型 ID，不带 EMRank/ 前缀。",
+    "default": ""
+  },
+  "embedding_dimensions": {
+    "type": "int",
+    "description": "向量维度",
+    "hint": "0 使用模型默认值。自定义维度时请填写向量模型 ID，修改已有维度前需检查知识库索引。",
+    "default": 0
   },
   "reranker": {
     "type": "bool",
     "description": "启用重排模型",
     "default": true
   },
+  "reranker_model": {
+    "type": "string",
+    "description": "重排模型 ID",
+    "hint": "留空自动同步，或填写一个已授权的公开模型 ID。",
+    "default": ""
+  },
   "decision": {
     "type": "bool",
     "description": "启用 System One 决策模型",
     "hint": "需要 AstrBot 4.29.4 或更高版本。旧版会自动跳过。",
     "default": true
+  },
+  "decision_model": {
+    "type": "string",
+    "description": "决策模型 ID",
+    "hint": "留空自动同步，或填写一个已授权的 System One 模型 ID。旧版宿主自动跳过。",
+    "default": ""
   }
 }
