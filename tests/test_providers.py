@@ -28,11 +28,18 @@ class AstrBotProviderTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(self.plugin, "CLIENT", self.client))
 
     async def test_dashboard_and_provider_registration(self):
+        from astrbot.core.config.default import VERSION
         from astrbot.core.star.context import Context
         from astrbot.core.star.star_manager import PluginManager
+        from packaging.specifiers import SpecifierSet
 
         metadata = PluginManager._load_plugin_metadata(str(Path.cwd()))
         self.assertEqual(metadata.name, self.plugin.PLUGIN)
+        # 4.29.3 lacks DecisionError and the System One provider.
+        supported = SpecifierSet(metadata.astrbot_version)
+        self.assertNotIn("4.29.3", supported)
+        self.assertIn("4.29.4", supported)
+        self.assertIn(VERSION, supported)
         self.assertTrue(Path("pages/EMRank/index.html").is_file())
         manager = SimpleNamespace(_mcp_init_task=None, inst_map={})
         context = SimpleNamespace(provider_manager=manager, registered_web_apis=[])

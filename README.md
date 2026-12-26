@@ -1,6 +1,8 @@
 # EMRank for AstrBot
 
-从 AstrBot Dashboard 登录 EMRank，同步 System One 决策、文本向量和重排模型。已在 AstrBot 4.29.4 和 4.30.5 验证。
+从 AstrBot Dashboard 登录 EMRank，同步 System One 决策、文本向量和重排模型。
+
+**最低要求为 AstrBot 4.29.4**。当前声明支持 4.29.4 至 4.30.5，两个端点版本都已完成宿主加载、授权、模型调用和撤销验证。4.29.3 及更早版本缺少插件依赖的原生 System One 决策接口，4.11.0 还缺少插件登录页所用的 Web API。修改版本号或跳过宿主版本检查无法补齐这些接口。
 
 ## 安装
 
