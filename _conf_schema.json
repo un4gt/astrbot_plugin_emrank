@@ -1,0 +1,18 @@
+{
+  "embedding": {
+    "type": "bool",
+    "description": "启用向量模型",
+    "default": true
+  },
+  "reranker": {
+    "type": "bool",
+    "description": "启用重排模型",
+    "default": true
+  },
+  "decision": {
+    "type": "bool",
+    "description": "启用 System One 决策模型",
+    "hint": "需要 AstrBot 4.29.4 或更高版本。旧版会自动跳过。",
+    "default": true
+  }
+}

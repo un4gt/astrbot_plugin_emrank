@@ -1,5 +1,7 @@
 """Load the real AstrBot providers with a stand-in for the private OAuth wheel."""
 
+import asyncio
+import json
 import os
 import sys
 import unittest
@@ -24,53 +26,137 @@ class AstrBotProviderTests(unittest.IsolatedAsyncioTestCase):
         cls.plugin = main
 
     def setUp(self):
+        from astrbot.core import astrbot_config
+        from astrbot.core.provider.manager import ProviderManager
+        from astrbot.core.star.context import Context
+
         self.client = AsyncMock()
         self.enterContext(patch.object(self.plugin, "CLIENT", self.client))
+        self.enterContext(patch.dict(astrbot_config, provider=[]))
+        config = SimpleNamespace(
+            confs={"default": astrbot_config}, default_conf=astrbot_config
+        )
+        self.manager = ProviderManager(
+            config, None, SimpleNamespace(default_persona="")
+        )
+        self.context = SimpleNamespace(
+            provider_manager=self.manager, registered_web_apis=[]
+        )
+        self.context.register_web_api = Context.register_web_api.__get__(self.context)
+
+    async def load_plugin(self, settings=None):
+        plugin = self.plugin.EMRankPlugin(self.context, settings)
+        await plugin.initialize()
+        self.addAsyncCleanup(plugin.terminate)
+        return plugin
 
     async def test_dashboard_and_provider_registration(self):
+        import yaml
         from astrbot.core.config.default import VERSION
-        from astrbot.core.star.context import Context
         from astrbot.core.star.star_manager import PluginManager
         from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
 
         metadata = PluginManager._load_plugin_metadata(str(Path.cwd()))
         self.assertEqual(metadata.name, self.plugin.PLUGIN)
-        # 4.29.3 lacks DecisionError and the System One provider.
-        supported = SpecifierSet(metadata.astrbot_version)
-        self.assertNotIn("4.29.3", supported)
-        self.assertIn("4.29.4", supported)
+        # 4.11 reads metadata but doesn't expose the version constraint.
+        manifest = yaml.safe_load(Path("metadata.yaml").read_text(encoding="utf-8"))
+        supported = SpecifierSet(manifest["astrbot_version"])
+        self.assertNotIn("4.10.9", supported)
+        self.assertIn("4.11.0", supported)
         self.assertIn(VERSION, supported)
         self.assertTrue(Path("pages/EMRank/index.html").is_file())
-        manager = SimpleNamespace(_mcp_init_task=None, inst_map={})
-        context = SimpleNamespace(provider_manager=manager, registered_web_apis=[])
-        context.register_web_api = Context.register_web_api.__get__(context)
-        plugin = self.plugin.EMRankPlugin(context)
-        await plugin.initialize()
-        self.addAsyncCleanup(plugin.terminate)
-        self.assertEqual(context.registered_web_apis[0][0], f"/{metadata.name}/account")
+        schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8"))
+        settings = {key: info["default"] for key, info in schema.items()}
         self.assertEqual(
-            set(plugin.adapters),
-            {"EMRank Decision", "EMRank Embedding", "EMRank Rerank"},
+            settings, {"embedding": True, "reranker": True, "decision": True}
         )
+        plugin = await self.load_plugin(settings)
+        self.assertIsNone(plugin.watcher)
+        endpoints = [api[0] for api in self.context.registered_web_apis]
+        expected = (
+            [f"/{metadata.name}/account"]
+            if Version(VERSION) >= Version("4.26.0")
+            else []
+        )
+        self.assertEqual(endpoints, expected)
+        adapters = {"EMRank Embedding", "EMRank Rerank"}
+        if Version(VERSION) >= Version("4.29.4"):
+            adapters.add("EMRank Decision")
+        self.assertEqual(set(plugin.adapters), adapters)
 
     async def test_sync_keeps_disabled_models_and_skips_missing_dimensions(self):
-        model = SimpleNamespace(kind="decision", id="demo/decide")
+        model = SimpleNamespace(kind="reranker", id="demo/rank")
         disabled = self.plugin.provider_config(model)
         disabled["enable"] = False
-        manager = AsyncMock()
-        manager.providers_config = [disabled, {"id": "other"}]
-        manager.inst_map = {}
-        plugin = self.plugin.EMRankPlugin(SimpleNamespace(provider_manager=manager))
+        self.manager.providers_config.extend([disabled, {"id": "other"}])
+        plugin = await self.load_plugin()
         missing = SimpleNamespace(kind="embedding", id="demo/unknown", dimensions=None)
         result = await plugin.sync([model, missing])
-        self.assertEqual(result["models"], ["EMRank/demo/decide"])
+        self.assertEqual(result["models"], ["EMRank/demo/rank"])
         self.assertEqual(result["skipped"], ["demo/unknown"])
-        manager.create_provider.assert_not_awaited()
-        manager.update_provider.assert_not_awaited()
-        manager.load_provider.assert_not_awaited()
-        manager.delete_provider.assert_not_awaited()
+        self.assertEqual(self.manager.providers_config, [disabled, {"id": "other"}])
+        self.assertFalse(self.manager.inst_map)
+
+    async def test_switches_pause_and_resume_only_previously_enabled_models(self):
+        embed = SimpleNamespace(kind="embedding", id="demo/embed", dimensions=2)
+        manual = SimpleNamespace(kind="embedding", id="demo/off", dimensions=2)
+        rank = SimpleNamespace(kind="reranker", id="demo/rank")
+        decision = SimpleNamespace(kind="decision", id="demo/decide")
+        self.manager.providers_config.extend(
+            [
+                self.plugin.provider_config(embed),
+                {**self.plugin.provider_config(manual), "enable": False},
+            ]
+        )
+        plugin = await self.load_plugin({"embedding": False, "decision": False})
+        self.assertEqual(plugin.kinds, ["reranker"])
+        self.assertTrue(all(not c["enable"] for c in self.manager.providers_config))
+        result = await plugin.sync([embed, manual, rank, decision])
+        self.assertEqual(result, {"models": ["EMRank/demo/rank"], "skipped": []})
+        self.assertEqual(len(self.manager.rerank_provider_insts), 1)
+        await plugin.terminate()
+        self.assertFalse(self.manager.rerank_provider_insts)
+        plugin = await self.load_plugin({"reranker": False})
+        await plugin.sync([embed, manual, rank])
+        self.assertEqual(list(self.manager.inst_map), ["EMRank/demo/embed"])
+        await plugin.sync([])
+        self.assertFalse(self.manager.embedding_provider_insts)
+        self.assertFalse(self.manager.providers_config)
+        await plugin.sync([embed])
+        self.assertEqual(len(self.manager.embedding_provider_insts), 1)
+
+    async def test_cli_login_and_logout_are_observed_without_polling_the_catalog(self):
+        plugin = await self.load_plugin()
+        self.client.status.side_effect = [None, "不过期", "不过期", None]
+        self.client.models.return_value = [
+            SimpleNamespace(kind="reranker", id="demo/rank")
+        ]
+        observed = []
+        done = asyncio.Event()
+
+        async def tick(_delay):
+            observed.append(list(self.manager.inst_map))
+            if len(observed) == 4:
+                done.set()
+                await asyncio.Event().wait()
+
+        with patch.object(asyncio, "sleep", tick):
+            await plugin.on_loaded()
+            watcher = plugin.watcher
+            await plugin.on_loaded()
+            self.assertIs(plugin.watcher, watcher)
+            await asyncio.wait_for(done.wait(), timeout=3)
+            await plugin.terminate()
+        self.assertTrue(watcher.done())
+        self.assertEqual(observed, [[], ["EMRank/demo/rank"], ["EMRank/demo/rank"], []])
+        self.client.models.assert_awaited_once()
+        self.assertFalse(self.manager.providers_config)
+        self.assertFalse(self.context.registered_web_apis)
 
     async def test_system_one_routes_through_native_client(self):
+        if not self.plugin.HAS_DECISION:
+            self.skipTest("AstrBot does not expose the native decision provider")
         from astrbot.core.provider.entities import DecisionBooleanQuestion
 
         model = SimpleNamespace(kind="decision", id="demo/decide")
